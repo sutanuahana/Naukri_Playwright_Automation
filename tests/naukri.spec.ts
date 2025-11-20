@@ -38,6 +38,102 @@ async function launchEdgeWithProfile(downloadDir: string): Promise<{ context: Br
   return { context, page };
 }
 
+// ------------------ EXTRACT RESUME HTML ------------------
+async function extractResumeHTML(newPage: Page): Promise<string> {
+  try {
+    const iframe = newPage.locator('#cv-iframe');
+    await iframe.waitFor({ state: 'visible', timeout: 8000 });
+
+    const html = await iframe.getAttribute('srcdoc');
+    return html || "";
+  } catch (err) {
+    console.log("⚠️ Could not extract resume HTML:", err);
+    return "";
+  }
+}
+
+// ------------------ CLEAN HTML → TEXT ------------------
+function cleanResumeHtml(html: string): string {
+  if (!html) return "";
+
+  return html
+    // Remove <style> ... </style> including base64 fonts
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+
+    // Remove <script> ... </script>
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+
+    // Remove base64 encoded strings
+    .replace(/data:[^'"]+;base64,[A-Za-z0-9+/=]+/gi, "")
+
+    // Remove HTML comments
+    .replace(/<!--[\s\S]*?-->/g, "")
+
+    // Remove invisible elements
+    .replace(/<[^>]+style="[^"]*display\s*:\s*none[^"]*"[^>]*>[\s\S]*?<\/[^>]+>/gi, "")
+
+    // Remove position-absolute elements
+    .replace(/<[^>]+position\s*:\s*absolute[^>]*>[\s\S]*?<\/[^>]+>/gi, "");
+}
+function htmlToPlainText(html: string): string {
+  return html
+    // Remove all tags
+    .replace(/<[^>]*>/g, " ")
+
+    // Decode entities
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+
+    // Remove multiple whitespace
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function cleanResumeText(raw: string): string {
+  return raw
+    .replace(/[\n\r]+/g, " ")       // convert newlines → space
+    .replace(/\s+/g, " ")           // collapse multiple spaces → one space
+    .replace(/\u00A0/g, " ")        // non-breaking space → normal space
+    .replace(/[^\x20-\x7E]/g, "")   // remove hidden unicode
+    .toLowerCase()
+    .trim();
+}
+
+
+
+// ------------------ COUNT KEYWORD MATCHES ------------------
+function countKeywordMatches(resumeText: string, keywords: string[]): number {
+  const cleanText = cleanResumeText(resumeText);
+  let matchCount = 0;
+
+  for (const kw of keywords) {
+    const keyword = kw.trim().toLowerCase();
+    console.log(keyword);
+    if (keyword && cleanText.includes(keyword)) {
+      matchCount++;
+    }
+  }
+  return matchCount;
+}
+
+function splitCommaKeywords(line: string): string[] {
+  return line
+    .split(",")                 // split by comma
+    .map(k => k.trim())         // remove spaces around
+    .filter(k => k.length > 0); // ignore empty entries
+}
+
+
+// ------------------ DECISION ------------------
+function shouldDownload(matchCount: number, threshold = 1): boolean {
+  return matchCount >= threshold;
+}
+
 // ------------------ MAIN TEST ------------------
 test('Naukri Resume Downloader', async () => {
 
@@ -103,7 +199,7 @@ test('Naukri Resume Downloader', async () => {
             .locator("//div[@class='details-wrapper']/div/a")
             .evaluateAll((links) => links.map((l) => (l as HTMLAnchorElement).href));
 
-          for (let i = 0; i < Math.min(hrefs.length, 10); i++) {
+          for (let i = 0; i < Math.min(hrefs.length, 1); i++) {
             const newPage = await context.newPage();
             try {
               await newPage.goto(hrefs[i], { waitUntil: 'load', timeout: 60000 });
@@ -127,6 +223,30 @@ test('Naukri Resume Downloader', async () => {
                 await newPage.close();
                 continue;
               }
+              
+              // ------------------ KEYWORD VALIDATION ------------------
+              const resumeHtml = await extractResumeHTML(newPage);
+              
+              const cleanedHtml = cleanResumeHtml(resumeHtml);
+
+              const resumeText = htmlToPlainText(cleanedHtml);
+              console.log("******************************************************")
+              console.log(resumeText);
+              const keywordsList1= splitCommaKeywords(keyword);
+              const matchCount = countKeywordMatches(resumeText, keywordsList1);
+              console.log("******************************************************")
+              console.log(matchCount);
+
+              console.log(`Profile ${i}: ${matchCount} keyword matches`);
+
+              if (!shouldDownload(matchCount, 1)) {
+                console.log(`❌ Skipping profile ${i} due to insufficient keyword matches`);
+                skippedProfiles[`${roleName}_profile${i}`] = `${matchCount} matches only`;
+                await newPage.close();
+                continue;
+              }
+
+              console.log(`✔ Profile ${i} qualifies → Downloading resume...`);
 
               const [download] = await Promise.all([
                 newPage.waitForEvent('download'),
