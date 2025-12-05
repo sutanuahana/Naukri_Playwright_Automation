@@ -30,7 +30,7 @@ def login_naukri():
     dlg.child_window(title="Enter your email ID/username", control_type="Edit").type_keys("Career@ahanait.com", with_spaces=True)
     
     # Enter Password
-    dlg.child_window(title="Enter your Password", control_type="Edit").type_keys("November@2025", with_spaces=True)
+    dlg.child_window(title="Enter your Password", control_type="Edit").type_keys("Dec@2025", with_spaces=True)
     
     # Click Log in button
     dlg.child_window(title="Log in", control_type="Button").click_input()

@@ -113,7 +113,7 @@ function countKeywordMatches(resumeText: string, keywords: string[]): number {
 
   for (const kw of keywords) {
     const keyword = kw.trim().toLowerCase();
-    console.log(keyword);
+    //console.log(keyword);
     if (keyword && cleanText.includes(keyword)) {
       matchCount++;
     }
@@ -174,7 +174,7 @@ test('Naukri Resume Downloader', async () => {
         .filter(Boolean);
 
       for (const keyword of keywordsList) {
-        console.log(`Searching for keyword: ${keyword}`);
+        //console.log(`Searching for keyword: ${keyword}`);
         try {
           const keywordInput = page.locator("//input[@placeholder='Enter keywords like skills, designation and company']"); 
           await keywordInput.waitFor({ state: 'visible' }); 
@@ -230,11 +230,11 @@ test('Naukri Resume Downloader', async () => {
               const cleanedHtml = cleanResumeHtml(resumeHtml);
 
               const resumeText = htmlToPlainText(cleanedHtml);
-              console.log("******************************************************")
-              console.log(resumeText);
+              //console.log("******************************************************")
+              //console.log(resumeText);
               const keywordsList1= splitCommaKeywords(keyword);
               const matchCount = countKeywordMatches(resumeText, keywordsList1);
-              console.log("******************************************************")
+              //console.log("******************************************************")
               console.log(matchCount);
 
               console.log(`Profile ${i}: ${matchCount} keyword matches`);
