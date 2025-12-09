@@ -1,7 +1,13 @@
-import { test, chromium, BrowserContext, Page, Download } from '@playwright/test';
+// tests/naukri.spec.ts
+import { test, chromium, BrowserContext, Page } from '@playwright/test';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as dotenv from 'dotenv';
+import {
+  downloadKeywordBlobsToLocal,
+  deleteLocalFile,
+  uploadLocalFileToBlob
+} from '../Utils/azureBlobUtils'; // ← adjust path if needed
 
 dotenv.config();
 
@@ -12,6 +18,12 @@ const EDGE_USER_DATA = process.env.EDGE_USER_DATA!;
 const EDGE_BINARY = process.env.EDGE_BINARY;
 const EDGE_PROFILE = process.env.EDGE_PROFILE || 'Default';
 
+
+const KEYWORDS_BLOB_PREFIX = process.env.KEYWORDS_BLOB_PREFIX || "";
+const RESUME_BLOB_PREFIX = process.env.RESUME_BLOB_PREFIX || "";
+
+
+// ensure local folders exist
 fs.mkdirSync(KEYWORDS_FOLDER, { recursive: true });
 fs.mkdirSync(RESUME_FOLDER, { recursive: true });
 
@@ -37,123 +49,126 @@ async function launchEdgeWithProfile(downloadDir: string): Promise<{ context: Br
   await page.waitForTimeout(1000);
   return { context, page };
 }
-
-// ------------------ EXTRACT RESUME HTML ------------------
+// ------------------ HTML / TEXT helpers ------------------
 async function extractResumeHTML(newPage: Page): Promise<string> {
   try {
     const iframe = newPage.locator('#cv-iframe');
     await iframe.waitFor({ state: 'visible', timeout: 8000 });
-
     const html = await iframe.getAttribute('srcdoc');
     return html || "";
   } catch (err) {
-    console.log("⚠️ Could not extract resume HTML:", err);
+    console.warn("Could not extract resume HTML:", err);
     return "";
   }
 }
 
-// ------------------ CLEAN HTML → TEXT ------------------
 function cleanResumeHtml(html: string): string {
   if (!html) return "";
-
   return html
-    // Remove <style> ... </style> including base64 fonts
     .replace(/<style[\s\S]*?<\/style>/gi, "")
-
-    // Remove <script> ... </script>
     .replace(/<script[\s\S]*?<\/script>/gi, "")
-
-    // Remove base64 encoded strings
     .replace(/data:[^'"]+;base64,[A-Za-z0-9+/=]+/gi, "")
-
-    // Remove HTML comments
     .replace(/<!--[\s\S]*?-->/g, "")
-
-    // Remove invisible elements
     .replace(/<[^>]+style="[^"]*display\s*:\s*none[^"]*"[^>]*>[\s\S]*?<\/[^>]+>/gi, "")
-
-    // Remove position-absolute elements
     .replace(/<[^>]+position\s*:\s*absolute[^>]*>[\s\S]*?<\/[^>]+>/gi, "");
 }
 function htmlToPlainText(html: string): string {
   return html
-    // Remove all tags
     .replace(/<[^>]*>/g, " ")
-
-    // Decode entities
     .replace(/&nbsp;/g, ' ')
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&#39;/g, "'")
     .replace(/&quot;/g, '"')
-
-    // Remove multiple whitespace
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
 }
-
 function cleanResumeText(raw: string): string {
   return raw
-    .replace(/[\n\r]+/g, " ")       // convert newlines → space
-    .replace(/\s+/g, " ")           // collapse multiple spaces → one space
-    .replace(/\u00A0/g, " ")        // non-breaking space → normal space
-    .replace(/[^\x20-\x7E]/g, "")   // remove hidden unicode
+    .replace(/[\n\r]+/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/\u00A0/g, " ")
+    .replace(/[^\x20-\x7E]/g, "")
     .toLowerCase()
     .trim();
 }
 
-
-
-// ------------------ COUNT KEYWORD MATCHES ------------------
+// ------------------ KEYWORD utilities ------------------
+function splitCommaKeywords(line: string): string[] {
+  return line.split(",").map(k => k.trim()).filter(Boolean);
+}
 function countKeywordMatches(resumeText: string, keywords: string[]): number {
   const cleanText = cleanResumeText(resumeText);
   let matchCount = 0;
-
   for (const kw of keywords) {
     const keyword = kw.trim().toLowerCase();
-    //console.log(keyword);
-    if (keyword && cleanText.includes(keyword)) {
-      matchCount++;
-    }
+    if (keyword && cleanText.includes(keyword)) matchCount++;
   }
   return matchCount;
 }
 
-function splitCommaKeywords(line: string): string[] {
-  return line
-    .split(",")                 // split by comma
-    .map(k => k.trim())         // remove spaces around
-    .filter(k => k.length > 0); // ignore empty entries
-}
-
-
-// ------------------ DECISION ------------------
-function shouldDownload(matchCount: number, threshold = 1): boolean {
-  return matchCount >= threshold;
-}
-
 // ------------------ MAIN TEST ------------------
-test('Naukri Resume Downloader', async () => {
-
+test('Naukri Resume Downloader — download keywords first, resume per keyword file', async () => {
   const skippedProfiles: Record<string, string> = {};
-  const keywordFiles = fs.readdirSync(KEYWORDS_FOLDER).filter(f => f.toLowerCase().endsWith('.txt'));
 
-  for (const fileName of keywordFiles) {
-    const filePath = path.join(KEYWORDS_FOLDER, fileName);
-    const roleName = path.parse(fileName).name;
-    const roleDownloadDir = path.join(RESUME_FOLDER, roleName);
-    fs.mkdirSync(roleDownloadDir, { recursive: true });
+  // 1) Download keyword blobs into local KEYWORDS_FOLDER (if prefix provided)
+  let downloadedKeywordFiles: Array<{ blobUrl: string; localPath: string; fileName: string }> = [];
+  if (KEYWORDS_BLOB_PREFIX) {
+    console.log(`Downloading keyword blobs from: ${KEYWORDS_BLOB_PREFIX} -> ${KEYWORDS_FOLDER}`);
+    try {
+      downloadedKeywordFiles = await downloadKeywordBlobsToLocal(KEYWORDS_BLOB_PREFIX, KEYWORDS_FOLDER);
+      console.log(`Downloaded ${downloadedKeywordFiles.length} keyword files.`);
+    } catch (err) {
+      console.error("Error downloading keyword blobs:", err);
+    }
+  }
 
-    console.log(`\nProcessing role: ${roleName}, saving to ${roleDownloadDir}`);
+  // 2) Build localFilesToProcess (prefer downloaded ones)
+  const localFilesToProcess: Array<{ localPath: string; fileName: string; fromBlob: boolean }> = [];
+  if (downloadedKeywordFiles.length > 0) {
+    for (const d of downloadedKeywordFiles) localFilesToProcess.push({ localPath: d.localPath, fileName: d.fileName, fromBlob: true });
+  } else {
+    const files = fs.readdirSync(KEYWORDS_FOLDER).filter(f => f.toLowerCase().endsWith('.txt'));
+    for (const f of files) localFilesToProcess.push({ localPath: path.join(KEYWORDS_FOLDER, f), fileName: f, fromBlob: false });
+  }
 
-    const { context, page } = await launchEdgeWithProfile(roleDownloadDir);
+  if (localFilesToProcess.length === 0) {
+    console.log(`No keyword files found in ${KEYWORDS_FOLDER}. Exiting.`);
+    return;
+  }
 
+  // 3) Process each keyword file sequentially
+  for (const item of localFilesToProcess) {
+    const { localPath, fileName, fromBlob } = item;
+    const keywordBase = path.parse(fileName).name; // e.g., sql from sql.txt
+    const roleResumeLocalDir = path.join(RESUME_FOLDER, keywordBase);
+    fs.mkdirSync(roleResumeLocalDir, { recursive: true });
+
+    console.log(`\nProcessing keyword file: ${fileName} → local resume folder: ${roleResumeLocalDir}`);
+
+    // read whole keyword file — each non-empty line is a search
+    let content: string;
+    try {
+      content = fs.readFileSync(localPath, 'utf-8');
+    } catch (err) {
+      console.error(`Failed to read ${localPath}:`, err);
+      continue;
+    }
+    const lines = content.split('\n').map(l => l.trim()).filter(Boolean);
+    if (lines.length === 0) {
+      console.log(`No keywords in ${fileName}, skipping.`);
+      if (fromBlob) deleteLocalFile(localPath);
+      continue;
+    }
+
+    // launch browser once per keyword file
+    const { context, page } = await launchEdgeWithProfile(roleResumeLocalDir);
     try {
       await page.goto('https://recruit.naukri.com', { waitUntil: 'domcontentloaded' });
 
-      // Hover and click "Search Resumes"
+      // open Search Resumes menu
       const resdexMenu = page.locator("(//div[contains(text(),'Resdex')])[1]");
       const elementHandle = await resdexMenu.elementHandle();
       if (elementHandle) {
@@ -162,43 +177,43 @@ test('Naukri Resume Downloader', async () => {
           (el as HTMLElement).dispatchEvent(evt);
         }, elementHandle);
       }
-
       const searchResumes = page.locator("//a[contains(text(),'Search Resumes')]");
       await searchResumes.waitFor({ state: 'visible', timeout: 30000 });
       await searchResumes.click();
 
-      // Read keywords
-      const keywordsList = fs.readFileSync(filePath, 'utf-8')
-        .split('\n')
-        .map(line => line.trim())
-        .filter(Boolean);
-
-      for (const keyword of keywordsList) {
-        //console.log(`Searching for keyword: ${keyword}`);
+      // iterate lines (each is one search)
+      for (const line of lines) {
         try {
-          const keywordInput = page.locator("//input[@placeholder='Enter keywords like skills, designation and company']"); 
-          await keywordInput.waitFor({ state: 'visible' }); 
-          await keywordInput.fill(''); 
-          await keywordInput.type(keyword); 
-          await page.keyboard.press('Escape'); 
+          const keywordsForLine = splitCommaKeywords(line);
+          if (keywordsForLine.length === 0) continue;
+          console.log(keywordsForLine);
+          console.log(keywordsForLine.length);
+          const requiredMatches = Math.ceil(keywordsForLine.length * 0.5); // 50% rule
+
+          // type search
+          const keywordInput = page.locator("//input[@placeholder='Enter keywords like skills, designation and company']");
+          await keywordInput.waitFor({ state: 'visible' });
+          await keywordInput.fill('');
+          await keywordInput.type(line);
+          await page.keyboard.press('Escape');
           await page.waitForTimeout(2000);
 
+          // set filters and search
           await page.waitForTimeout(1500);
           await page.locator("//h4[contains(text(),'Employment Details')]").click();
-
           await page.locator("//span[contains(text(),'15 days')]").click();
           await page.waitForTimeout(1000);
-
           await page.locator("//*[@id='adv-active-in']").click();
           await page.locator("//li[@value='a4']//span//span[contains(text(),'15 days')]").click();
-
           await page.locator("//button[@id='adv-search-btn']").click();
           await page.waitForTimeout(4000);
 
+          // candidate links
           const hrefs: string[] = await page
             .locator("//div[@class='details-wrapper']/div/a")
             .evaluateAll((links) => links.map((l) => (l as HTMLAnchorElement).href));
 
+          // process first candidate only (change 1 -> N to download more)
           for (let i = 0; i < Math.min(hrefs.length, 1); i++) {
             const newPage = await context.newPage();
             try {
@@ -208,81 +223,87 @@ test('Naukri Resume Downloader', async () => {
               const attachedTab = newPage.locator("//div[@class='naukri-tabs-tab']/div[text()='Attached CV']");
               const isTabVisible = await attachedTab.isVisible();
               if (!isTabVisible) {
-                skippedProfiles[`${roleName}_profile${i}`] = 'No Attached CV tab found';
+                skippedProfiles[`${keywordBase}_profile${i}`] = 'No Attached CV tab found';
                 await newPage.close();
                 continue;
               }
-
               await attachedTab.click();
-
-              await page.waitForTimeout(4000);
+              await newPage.waitForTimeout(4000);
 
               const downloadBtn = newPage.locator("//button[@aria-label='Download Resume']");
               if (!(await downloadBtn.isVisible())) {
-                skippedProfiles[`${roleName}_profile${i}`] = 'Download Resume button not found';
+                skippedProfiles[`${keywordBase}_profile${i}`] = 'Download Resume button not found';
                 await newPage.close();
                 continue;
               }
-              
-              // ------------------ KEYWORD VALIDATION ------------------
+
+              // validate resume content for keywords
               const resumeHtml = await extractResumeHTML(newPage);
-              
               const cleanedHtml = cleanResumeHtml(resumeHtml);
-
               const resumeText = htmlToPlainText(cleanedHtml);
-              //console.log("******************************************************")
-              //console.log(resumeText);
-              const keywordsList1= splitCommaKeywords(keyword);
-              const matchCount = countKeywordMatches(resumeText, keywordsList1);
-              //console.log("******************************************************")
-              console.log(matchCount);
+              const matchCount = countKeywordMatches(resumeText, keywordsForLine);
+              console.log(`Profile ${i}: ${matchCount} / ${keywordsForLine.length} matches (required ${requiredMatches})`);
 
-              console.log(`Profile ${i}: ${matchCount} keyword matches`);
-
-              if (!shouldDownload(matchCount, 1)) {
-                console.log(`❌ Skipping profile ${i} due to insufficient keyword matches`);
-                skippedProfiles[`${roleName}_profile${i}`] = `${matchCount} matches only`;
+              if (matchCount < requiredMatches) {
+                console.log(`Skipping profile ${i}: ${matchCount} < ${requiredMatches}`);
+                skippedProfiles[`${keywordBase}_profile${i}`] = `${matchCount} matches only`;
                 await newPage.close();
                 continue;
               }
 
-              console.log(`✔ Profile ${i} qualifies → Downloading resume...`);
-
+              // download resume to RESUME_FOLDER/<keywordBase>/
+              console.log('Downloading resume...');
               const [download] = await Promise.all([
                 newPage.waitForEvent('download'),
                 downloadBtn.click(),
               ]);
-
               const suggestedName = download.suggestedFilename();
-              const savePath = path.join(roleDownloadDir, suggestedName);
-              await download.saveAs(savePath);
+              const localSavePath = path.join(roleResumeLocalDir, suggestedName);
+              await download.saveAs(localSavePath);
+              console.log(`Saved resume locally: ${localSavePath}`);
 
-              console.log(`Downloaded: ${suggestedName}`);
+              // upload to blob under RESUME_BLOB_PREFIX + keywordBase + '/'
+              if (RESUME_BLOB_PREFIX) {
+                const blobTarget = `${RESUME_BLOB_PREFIX}${keywordBase}/${suggestedName}`;
+                try {
+                  const uploadedUrl = await uploadLocalFileToBlob(localSavePath, blobTarget);
+                  console.log(`Uploaded resume to blob: ${uploadedUrl}`);
+                } catch (uploadErr) {
+                  console.error(`Upload failed for ${localSavePath}:`, uploadErr);
+                }
+              }
+
+              // delete local resume copy unless KEEP_LOCAL_RESUMES is true
+             
               await newPage.waitForTimeout(1000);
               await newPage.close();
-
-            } catch (e: any) {
-              skippedProfiles[`${roleName}_profile${i}`] = `Error downloading profile: ${e.message}`;
-              await newPage.close();
+            } catch (candidateErr: any) {
+              skippedProfiles[`${keywordBase}_profile${i}`] = `Error processing candidate: ${candidateErr?.message || candidateErr}`;
+              try { await newPage.close(); } catch {}
             }
-          }
+          } // end candidates loop
 
-        } catch (e: any) {
-          console.log(`Keyword '${keyword}' failed: ${e.message}`);
+        } catch (searchErr: any) {
+          console.error(`Search failed for line "${line}":`, searchErr);
         }
-      }
+      } // end lines loop
 
-    } catch (e: any) {
-      console.log(`Role ${roleName} failed: ${e.message}`);
+    } catch (roleErr: any) {
+      console.error(`Failed processing keyword file ${fileName}:`, roleErr);
     } finally {
       await context.close();
+      // delete keyword file only if it was downloaded from blob
+      if (fromBlob) {
+        try { deleteLocalFile(localPath); console.log(`Deleted temp keyword file ${localPath}`); } catch (e) { /* ignore */ }
+      }
     }
-  }
+  } // end for each keyword file
 
+  // final summary
   if (Object.keys(skippedProfiles).length > 0) {
     console.log('\n===== Skipped Profiles =====');
-    for (const [profile, reason] of Object.entries(skippedProfiles)) {
-      console.log(`${profile}: ${reason}`);
-    }
+    for (const [p, reason] of Object.entries(skippedProfiles)) console.log(`${p}: ${reason}`);
+  } else {
+    console.log('\nAll processed without skipped profiles.');
   }
 });

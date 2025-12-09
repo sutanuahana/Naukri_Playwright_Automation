@@ -9,8 +9,14 @@
   "description": "",
   "devDependencies": {
     "@playwright/test": "^1.56.0",
-    "@types/node": "^24.7.2",
+    "@types/mime-types": "^3.0.1",
+    "@types/node": "^24.10.2",
     "dotenv": "^17.2.3",
     "playwright": "^1.56.0"
+  },
+  "dependencies": {
+    "@azure/storage-blob": "^12.29.1",
+    "mime-types": "^3.0.2",
+    "uuid": "^13.0.0"
   }
 }
